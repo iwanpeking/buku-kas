@@ -4,10 +4,14 @@ import { InventoryView, LaporanInventaris } from "./Inventory.jsx";
 import { CatalogView } from "./Catalog.jsx";
 import { ServisView } from "./Servis.jsx";
 import {
+  NotaPicker, NotaViewer, compressImage, nextNotaNumber, uploadNotaPhotos, removeNotaPhotos,
+  getNotaDataUrls, buildNotaAppendixHTML, NOTA_REPORT_CSS, MAX_FOTO_PER_NOTA,
+} from "./Nota.jsx";
+import {
   Plus, Printer, Upload, CheckCircle2, ChevronLeft, ChevronRight,
   Trash2, X, Lock, Unlock, FolderPlus, Loader2, ArrowDownCircle,
   ArrowUpCircle, AlertCircle, Pencil, Camera, Download, DatabaseBackup, Eye, Settings2,
-  ClipboardList, ArrowRightCircle, CheckCircle, Users
+  ClipboardList, ArrowRightCircle, CheckCircle, Users, Paperclip
 } from "lucide-react";
 
 /* ---------------------------------------------------------
@@ -120,6 +124,10 @@ export default function BukuKas() {
   const [confirmLock, setConfirmLock] = useState(false);
   const [pendingImport, setPendingImport] = useState(null);
   const [showPreview, setShowPreview] = useState(false);
+  const [notaOpt, setNotaOpt] = useState({ on: false, perPage: 4 });
+  const [notaMap, setNotaMap] = useState({}); // path foto -> data-URL (untuk laporan)
+  const [notaLoading, setNotaLoading] = useState(false);
+  const [viewNota, setViewNota] = useState(null); // { title, paths }
   const [toast, setToast] = useState(null);
   const importRef = useRef(null);
 
@@ -626,6 +634,35 @@ export default function BukuKas() {
     });
   }, [scopedEntries]);
 
+  // Nomor nota berikutnya (ditulis tangan di nota fisik) untuk scope yang sedang dibuka
+  const nextNoNota = useMemo(
+    () => nextNotaNumber(entries, { mode, projectId: currentProjectId, bulan: currentMonth }),
+    [entries, mode, currentProjectId, currentMonth]
+  );
+  const notaPhotoCount = useMemo(
+    () => rows.reduce((s, r) => s + (r.fotoNota ? r.fotoNota.length : 0), 0),
+    [rows]
+  );
+
+  // Saat opsi "lampiran nota" dinyalakan di pratinjau, siapkan fotonya
+  useEffect(() => {
+    if (!showPreview || !notaOpt.on) return undefined;
+    const missing = rows.flatMap((r) => r.fotoNota || []).filter((p) => !notaMap[p]);
+    if (!missing.length) return undefined;
+    let cancelled = false;
+    setNotaLoading(true);
+    getNotaDataUrls(missing)
+      .then((m) => { if (!cancelled) setNotaMap((prev) => ({ ...prev, ...m })); })
+      .finally(() => { if (!cancelled) setNotaLoading(false); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showPreview, notaOpt.on, rows]);
+
+  // Tutup pratinjau -> opsi lampiran kembali mati (supaya tidak ikut tercetak tanpa sengaja)
+  useEffect(() => {
+    if (!showPreview) setNotaOpt((o) => (o.on ? { ...o, on: false } : o));
+  }, [showPreview]);
+
   const uniqueCenters = useMemo(() => {
     const set = new Set(entries.map((e) => (e.center || "").trim()).filter(Boolean));
     return Array.from(set).sort();
@@ -653,23 +690,67 @@ export default function BukuKas() {
     setEditingEntry(entry);
     setShowEntryModal(true);
   }
+  // Folder penyimpanan foto nota: project -> project/<id>, bulanan -> bulanan/<id user>
+  function notaFolder(scope, projectId) {
+    return scope === "project" ? `project/${projectId}` : `bulanan/${currentUser?.id || "anon"}`;
+  }
   async function saveEntry(data) {
-    const { _inventaris, ...entryData } = data;
+    const { _inventaris, _notaNew = [], ...entryData } = data;
     let savedId;
     if (editingEntry) {
-      const next = entries.map((e) => (e.id === editingEntry.id ? { ...e, ...entryData } : e));
+      // foto baru diunggah dulu; kalau gagal, form tetap terbuka supaya bisa dicoba lagi
+      let uploaded = [];
+      if (_notaNew.length) {
+        try {
+          uploaded = await uploadNotaPhotos(_notaNew, notaFolder(editingEntry.scope, editingEntry.projectId), editingEntry.id);
+        } catch (err) {
+          console.error(err);
+          showToast("Gagal mengunggah foto nota. Cek koneksi lalu coba lagi.", "error");
+          return;
+        }
+      }
+      const keptPaths = entryData.fotoNota || [];
+      const removed = (editingEntry.fotoNota || []).filter((p) => !keptPaths.includes(p));
+      const fotoNota = [...keptPaths, ...uploaded];
+      const patch = { ...entryData };
+      delete patch.fotoNota;
+      if (fotoNota.length) patch.fotoNota = fotoNota;
+      const next = entries.map((e) => {
+        if (e.id !== editingEntry.id) return e;
+        const merged = { ...e, ...patch };
+        if (!fotoNota.length) delete merged.fotoNota;
+        return merged;
+      });
       await persistEntries(next);
+      if (removed.length) removeNotaPhotos(removed);
       showToast("Catatan diperbarui.");
       savedId = editingEntry.id;
     } else {
+      const newId = uid();
+      let uploaded = [];
+      if (_notaNew.length) {
+        try {
+          uploaded = await uploadNotaPhotos(
+            _notaNew,
+            notaFolder(mode, mode === "project" ? currentProjectId : null),
+            newId
+          );
+        } catch (err) {
+          console.error(err);
+          showToast("Gagal mengunggah foto nota. Cek koneksi lalu coba lagi.", "error");
+          return;
+        }
+      }
       const newEntry = {
-        id: uid(),
+        id: newId,
         scope: mode,
         bulan: mode === "bulanan" ? currentMonth : null,
         projectId: mode === "project" ? currentProjectId : null,
         createdAt: Date.now(),
         ...entryData,
       };
+      delete newEntry.fotoNota;
+      if (uploaded.length) newEntry.fotoNota = uploaded;
       await persistEntries([...entries, newEntry]);
       if (_inventaris) {
         await addInventoryItem(_inventaris, {
@@ -677,7 +758,7 @@ export default function BukuKas() {
           txProjectId: mode === "project" ? currentProjectId : null,
         });
       }
-      showToast("Catatan ditambahkan.");
+      showToast(newEntry.noNota ? `Catatan ditambahkan. Tulis nomor ${newEntry.noNota} di nota.` : "Catatan ditambahkan.");
       savedId = newEntry.id;
     }
     setShowEntryModal(false);
@@ -688,7 +769,9 @@ export default function BukuKas() {
     }, 150);
   }
   async function deleteEntry(id) {
+    const target = entries.find((e) => e.id === id);
     await persistEntries(entries.filter((e) => e.id !== id));
+    if (target?.fotoNota?.length) removeNotaPhotos(target.fotoNota);
     showToast("Catatan dihapus.");
     setConfirmDeleteId(null);
   }
@@ -912,9 +995,12 @@ export default function BukuKas() {
   }
 
   function buildReportHTML(opts = {}) {
-    const { preview = false } = opts;
+    const { preview = false, withNota = notaOpt.on, notaData = notaMap } = opts;
     const scopeTitle = mode === "bulanan" ? "Laporan Kas Bulanan" : "Laporan Kas Project";
     const scopeSub = mode === "bulanan" ? monthLabel(currentMonth) : (currentProject?.name || "");
+    const notaAppendix = withNota
+      ? buildNotaAppendixHTML({ rows, notaMap: notaData, perPage: notaOpt.perPage, title: `${scopeTitle} ${scopeSub}`.trim() })
+      : "";
     const isSelesai = mode === "project" && currentProject?.status === "selesai";
     const stampHtml = isSelesai
       ? `<div class="stamp">SELESAI<br><span style="font-size:9px;font-weight:400;letter-spacing:.03em">${dateLabelID(currentProject.selesaiAt)}</span></div>`
@@ -925,7 +1011,7 @@ export default function BukuKas() {
         <td class="mono nowrap">${dateLabelID(r.tanggal)}</td>
         <td>${escapeHtml(r.center || "—")}</td>
         ${mode === "project" ? `<td class="mono nowrap" style="color:#7C5E20">${escapeHtml(formatNoPD(r.noPermintaan) || "—")}</td>` : ""}
-        <td>${escapeHtml(r.keterangan)}</td>
+        <td>${escapeHtml(r.keterangan)}${r.noNota ? `<div class="notano">Nota ${escapeHtml(r.noNota)}</div>` : ""}</td>
         <td class="mono nowrap amount" style="text-align:right;color:#2E6B4F;font-weight:500">${r.masuk ? rupiah(r.masuk) : "—"}</td>
         <td class="mono nowrap amount" style="text-align:right;color:#9C3B34;font-weight:500">${r.keluar ? rupiah(r.keluar) : "—"}</td>
         <td class="mono nowrap amount" style="text-align:right;font-weight:700">${rupiah(r.saldo)}</td>
@@ -991,6 +1077,7 @@ export default function BukuKas() {
       display:flex;flex-direction:column;min-height:263mm;}
     .sig{margin-top:auto !important;padding-top:40px;}
   }
+  ${NOTA_REPORT_CSS}
 </style></head>
 <body>
   <div class="toolbar"${preview ? ' style="display:none"' : ""}><button class="printbtn" onclick="window.print()">🖨 Cetak / Simpan PDF</button></div>
@@ -1045,12 +1132,23 @@ export default function BukuKas() {
     </div>
     <footer>Buku Kas — dokumen ini dibuat secara digital</footer>
   </div>
+  ${notaAppendix}
 </body></html>`;
   }
 
-  function handlePrint() {
+  async function handlePrint() {
     persistSignatures(preparer, checker);
-    const html = buildReportHTML();
+    let data = notaMap;
+    if (notaOpt.on) {
+      const missing = rows.flatMap((r) => r.fotoNota || []).filter((p) => !notaMap[p]);
+      if (missing.length) {
+        showToast("Menyiapkan foto nota untuk laporan...");
+        const m = await getNotaDataUrls(missing);
+        data = { ...notaMap, ...m };
+        setNotaMap(data);
+      }
+    }
+    const html = buildReportHTML({ notaData: data });
     const blob = new Blob([html], { type: "text/html" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1581,7 +1679,29 @@ export default function BukuKas() {
                       <Td className="bk-mono" style={{ color: T.brassDark }}>{formatNoPD(r.noPermintaan) || "—"}</Td>
                     )}
                     {mode === "project" && <Td>{projects.find((p) => p.id === r.projectId)?.name || "-"}</Td>}
-                    <Td>{r.keterangan}</Td>
+                    <Td>
+                      {r.keterangan}
+                      {(r.noNota || (r.fotoNota && r.fotoNota.length > 0)) && (
+                        <div className="no-print flex items-center flex-wrap gap-2 mt-1">
+                          {r.noNota && (
+                            <span className="bk-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: T.paperDark, color: T.brassDark }}>
+                              {r.noNota}
+                            </span>
+                          )}
+                          {r.fotoNota && r.fotoNota.length > 0 ? (
+                            <button
+                              onClick={(e) => { e.stopPropagation(); setViewNota({ title: `${r.noNota || "Nota"} — ${r.keterangan}`, paths: r.fotoNota }); }}
+                              className="flex items-center gap-1 text-[11px] underline"
+                              style={{ color: T.inkSoft }}
+                            >
+                              <Paperclip size={11} /> {r.fotoNota.length} foto
+                            </button>
+                          ) : (
+                            r.keluar > 0 && <span className="text-[11px]" style={{ color: T.inkSoft }}>belum ada foto</span>
+                          )}
+                        </div>
+                      )}
+                    </Td>
                     <Td align="right" className="bk-mono" style={{ color: T.masuk }}>
                       {r.masuk ? rupiah(r.masuk) : "—"}
                     </Td>
@@ -1703,9 +1823,13 @@ export default function BukuKas() {
           initial={editingEntry}
           existingCenters={uniqueCenters}
           apiKey={apiKey}
+          suggestedNoNota={nextNoNota}
           onClose={() => { setShowEntryModal(false); setEditingEntry(null); }}
           onSave={saveEntry}
         />
+      )}
+      {viewNota && (
+        <NotaViewer title={viewNota.title} paths={viewNota.paths} onClose={() => setViewNota(null)} />
       )}
       {showProjectModal && (
         <ProjectModal onClose={() => setShowProjectModal(false)} onCreate={createProject} />
@@ -1851,6 +1975,30 @@ export default function BukuKas() {
                   style={{ border: `1px solid ${T.line}` }} />
               </div>
             </div>
+            {notaPhotoCount > 0 && (
+              <div className="flex-shrink-0 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5"
+                style={{ background: T.paperDark, borderBottom: `1px solid ${T.line}` }}>
+                <label className="flex items-center gap-2 text-sm" style={{ color: T.ink }}>
+                  <input type="checkbox" checked={notaOpt.on}
+                    onChange={(e) => setNotaOpt((o) => ({ ...o, on: e.target.checked }))} />
+                  Sertakan lampiran nota ({notaPhotoCount} foto)
+                </label>
+                {notaOpt.on && (
+                  <select value={notaOpt.perPage}
+                    onChange={(e) => setNotaOpt((o) => ({ ...o, perPage: Number(e.target.value) }))}
+                    className="text-xs px-2 py-1.5 rounded-md" style={{ border: `1px solid ${T.line}` }}>
+                    <option value={2}>2 foto per lembar (besar)</option>
+                    <option value={4}>4 foto per lembar</option>
+                    <option value={6}>6 foto per lembar (kecil)</option>
+                  </select>
+                )}
+                {notaLoading && (
+                  <span className="flex items-center gap-1 text-xs" style={{ color: T.inkSoft }}>
+                    <Loader2 size={12} className="animate-spin" /> memuat foto...
+                  </span>
+                )}
+              </div>
+            )}
             <iframe title="Pratinjau Laporan" srcDoc={buildReportHTML({ preview: true })} className="flex-1 w-full border-0" />
           </div>
         </div>
@@ -2008,7 +2156,7 @@ function ModalShell({ onClose, title, children }) {
   );
 }
 
-function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) {
+function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "", onClose, onSave }) {
   const [jenis, setJenis] = useState(initial ? (initial.masuk ? "masuk" : "keluar") : "keluar");
   const [tanggal, setTanggal] = useState(initial?.tanggal || todayISO());
   const [center, setCenter] = useState(initial?.center || "");
@@ -2017,6 +2165,38 @@ function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) 
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrError, setOcrError] = useState("");
   const fileRef = useRef(null);
+
+  // Foto nota: yang sudah tersimpan (kept) + foto baru yang menunggu disimpan (added)
+  const [keptPhotos, setKeptPhotos] = useState(initial?.fotoNota || []);
+  const [addedPhotos, setAddedPhotos] = useState([]); // [{ id, blob, url }]
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const noNota = initial?.noNota || (jenis === "keluar" ? suggestedNoNota : "");
+
+  async function addPhotoFiles(files) {
+    const room = MAX_FOTO_PER_NOTA - keptPhotos.length - addedPhotos.length;
+    if (room <= 0) return;
+    setPhotoBusy(true);
+    try {
+      const made = [];
+      for (const f of files.slice(0, room)) {
+        const blob = await compressImage(f);
+        made.push({ id: uid(), blob, url: URL.createObjectURL(blob) });
+      }
+      setAddedPhotos((prev) => [...prev, ...made]);
+    } catch (err) {
+      console.error(err);
+      alert("Foto tidak bisa diproses. Coba foto lain atau ambil ulang.");
+    } finally {
+      setPhotoBusy(false);
+    }
+  }
+  function removeAddedPhoto(id) {
+    setAddedPhotos((prev) => {
+      const t = prev.find((p) => p.id === id);
+      if (t) URL.revokeObjectURL(t.url);
+      return prev.filter((p) => p.id !== id);
+    });
+  }
 
   // Pembelian barang inventaris toko (opsional, hanya untuk Uang Keluar & catatan baru)
   const [isInventaris, setIsInventaris] = useState(false);
@@ -2037,6 +2217,7 @@ function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) 
     }
     setOcrBusy(true);
     setOcrError("");
+    addPhotoFiles([file]); // foto yang sama ikut disimpan sebagai lampiran nota
     try {
       const base64 = await fileToBase64(file);
       const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -2090,12 +2271,19 @@ function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) 
       alert("Isi merk barang untuk masuk ke inventaris.");
       return;
     }
+    if (photoBusy) {
+      alert("Foto masih diproses, tunggu sebentar lalu simpan lagi.");
+      return;
+    }
     onSave({
       tanggal,
       center: center.trim(),
       keterangan: keterangan.trim(),
       masuk: jenis === "masuk" ? amount : 0,
       keluar: jenis === "keluar" ? amount : 0,
+      ...(jenis === "keluar" && noNota ? { noNota } : {}),
+      fotoNota: keptPhotos,
+      _notaNew: addedPhotos.map((p) => p.blob),
       ...(isInventaris && !initial
         ? {
             _inventaris: {
@@ -2172,6 +2360,28 @@ function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) 
       <input type="number" value={jumlah} onChange={(e) => setJumlah(e.target.value)}
         placeholder="0" className="bk-mono w-full text-sm px-3 py-2 rounded-md mb-4"
         style={{ border: `1px solid ${T.line}` }} />
+
+      {jenis === "keluar" && (
+        <div className="rounded-md p-3 mb-4" style={{ background: T.paper }}>
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div>
+              <div className="text-xs font-medium" style={{ color: T.inkSoft }}>Nomor nota</div>
+              <div className="bk-mono text-lg font-semibold" style={{ color: T.brassDark }}>{noNota || "—"}</div>
+            </div>
+            <div className="text-[11px] text-right" style={{ color: T.inkSoft }}>
+              Tulis nomor ini dengan pulpen<br />di nota fisik, lalu difoto.
+            </div>
+          </div>
+          <NotaPicker
+            kept={keptPhotos}
+            added={addedPhotos}
+            busy={photoBusy}
+            onAddFiles={addPhotoFiles}
+            onRemoveKept={(p) => setKeptPhotos((prev) => prev.filter((x) => x !== p))}
+            onRemoveAdded={removeAddedPhoto}
+          />
+        </div>
+      )}
 
       {!initial && jenis === "keluar" && (
         <>
