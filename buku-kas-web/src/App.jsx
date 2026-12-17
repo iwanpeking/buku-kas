@@ -1,17 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { supabase } from "./supabaseClient.js";
 import { InventoryView, LaporanInventaris } from "./Inventory.jsx";
-import { CatalogView } from "./Catalog.jsx";
-import { ServisView } from "./Servis.jsx";
-import {
-  NotaPicker, NotaViewer, compressImage, nextNotaNumber, uploadNotaPhotos, removeNotaPhotos,
-  getNotaDataUrls, buildNotaAppendixHTML, NOTA_REPORT_CSS, MAX_FOTO_PER_NOTA,
-} from "./Nota.jsx";
 import {
   Plus, Printer, Upload, CheckCircle2, ChevronLeft, ChevronRight,
   Trash2, X, Lock, Unlock, FolderPlus, Loader2, ArrowDownCircle,
   ArrowUpCircle, AlertCircle, Pencil, Camera, Download, DatabaseBackup, Eye, Settings2,
-  ClipboardList, ArrowRightCircle, CheckCircle, Users, Paperclip
+  ClipboardList, ArrowRightCircle, CheckCircle, Users
 } from "lucide-react";
 
 /* ---------------------------------------------------------
@@ -66,13 +60,6 @@ const FONTS = `
 const rupiah = (n) =>
   "Rp " + Math.round(Number(n) || 0).toLocaleString("id-ID");
 
-const formatNoPD = (code) => code || "";
-// "0826" untuk Agustus 2026 (bulan-tahun 2 digit), dipakai sebagai bagian nomor permintaan dana
-const periodCodeMMYY = (tanggalISO) => {
-  const [y, m] = (tanggalISO || todayISO()).split("-");
-  return m + y.slice(2);
-};
-
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const thisMonth = () => new Date().toISOString().slice(0, 7);
 
@@ -89,6 +76,15 @@ const dateLabelID = (iso) => {
   if (!iso) return "-";
   const d = new Date(iso + "T00:00:00");
   return d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" });
+};
+
+// Urutan project: terbaru dibuat di atas, label menampilkan tanggal dibuat
+const projectsNewestFirst = (list) => [...list].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+const projectOptionLabel = (p, withStatus = false) => {
+  const tgl = p.createdAt
+    ? new Date(p.createdAt).toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" })
+    : "";
+  return `${p.name}${tgl ? ` · dibuat ${tgl}` : ""}${withStatus && p.status === "selesai" ? " — Selesai" : ""}`;
 };
 const shiftMonth = (ym, delta) => {
   const [y, m] = ym.split("-").map(Number);
@@ -124,10 +120,6 @@ export default function BukuKas() {
   const [confirmLock, setConfirmLock] = useState(false);
   const [pendingImport, setPendingImport] = useState(null);
   const [showPreview, setShowPreview] = useState(false);
-  const [notaOpt, setNotaOpt] = useState({ on: false, perPage: 4 });
-  const [notaMap, setNotaMap] = useState({}); // path foto -> data-URL (untuk laporan)
-  const [notaLoading, setNotaLoading] = useState(false);
-  const [viewNota, setViewNota] = useState(null); // { title, paths }
   const [toast, setToast] = useState(null);
   const importRef = useRef(null);
 
@@ -142,21 +134,16 @@ export default function BukuKas() {
   const [requests, setRequests] = useState([]);
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [editingRequest, setEditingRequest] = useState(null);
-  const [requestDraft, setRequestDraft] = useState(null);
   const [confirmDeleteRequestId, setConfirmDeleteRequestId] = useState(null);
   const [previewRequest, setPreviewRequest] = useState(null);
   const [requestProjectFilter, setRequestProjectFilter] = useState("");
 
   const [currentUser, setCurrentUser] = useState(null);
   const [inventoryItems, setInventoryItems] = useState([]);
-  const [priceCatalog, setPriceCatalog] = useState([]);
-  const [serviceLogs, setServiceLogs] = useState([]);
   const projectDataRef = useRef({}); // projectId -> {name,status,selesaiAt,entries,requests}
   const [showMembersModal, setShowMembersModal] = useState(false);
   const [projectMembers, setProjectMembers] = useState([]);
   const [membersBusy, setMembersBusy] = useState(false);
-  const [transferringRequest, setTransferringRequest] = useState(null);
-  const [convertingRequest, setConvertingRequest] = useState(null);
 
   /* ---------- load persisted data ---------- */
   useEffect(() => {
@@ -179,7 +166,7 @@ export default function BukuKas() {
         if (projErr) throw projErr;
 
         // Inventaris komputer — tabel terpisah dari projects, tidak
-        // memengaruhi data Uang Bulanan / Uang Project / Permintaan Dana.
+        // memengaruhi data Uang Bulanan / Uang Project yang sudah ada.
         const { data: invRows, error: invErr } = await supabase
           .from("inventory_items")
           .select("*, inventory_maintenance(*)")
@@ -188,27 +175,6 @@ export default function BukuKas() {
           console.error("Gagal memuat inventaris:", invErr);
         } else {
           setInventoryItems(invRows || []);
-        }
-
-        const { data: catalogRows, error: catErr } = await supabase
-          .from("price_catalog")
-          .select("*")
-          .order("paket", { ascending: true })
-          .order("urutan", { ascending: true });
-        if (catErr) {
-          console.error("Gagal memuat katalog harga:", catErr);
-        } else {
-          setPriceCatalog(catalogRows || []);
-        }
-
-        const { data: serviceRows, error: svcErr } = await supabase
-          .from("service_log")
-          .select("*")
-          .order("tanggal_masalah", { ascending: false });
-        if (svcErr) {
-          console.error("Gagal memuat catatan servis:", svcErr);
-        } else {
-          setServiceLogs(serviceRows || []);
         }
 
         const projectsList = [];
@@ -393,120 +359,6 @@ export default function BukuKas() {
     }
   }
 
-  /* ---------- catatan servis CRUD ---------- */
-  function normalizeServiceLog(obj) {
-    const out = { ...obj };
-    ["tanggal_selesai", "unit_id"].forEach((k) => { if (out[k] === "") out[k] = null; });
-    return out;
-  }
-  async function addServiceLog(data) {
-    try {
-      const { data: row, error } = await supabase
-        .from("service_log")
-        .insert(normalizeServiceLog(data))
-        .select()
-        .single();
-      if (error) throw error;
-      setServiceLogs((prev) => [row, ...prev]);
-      showToast("Catatan servis disimpan.");
-      return row;
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal menyimpan catatan servis.", "error");
-      return null;
-    }
-  }
-  async function updateServiceLog(id, patch) {
-    try {
-      const clean = normalizeServiceLog(patch);
-      const { error } = await supabase
-        .from("service_log")
-        .update({ ...clean, updated_at: new Date().toISOString() })
-        .eq("id", id);
-      if (error) throw error;
-      setServiceLogs((prev) => prev.map((l) => (l.id === id ? { ...l, ...clean } : l)));
-      showToast("Catatan servis diperbarui.");
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal memperbarui catatan servis.", "error");
-    }
-  }
-  async function deleteServiceLog(id) {
-    try {
-      const { error } = await supabase.from("service_log").delete().eq("id", id);
-      if (error) throw error;
-      setServiceLogs((prev) => prev.filter((l) => l.id !== id));
-      showToast("Catatan servis dihapus.");
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal menghapus catatan servis.", "error");
-    }
-  }
-
-  /* ---------- katalog harga CRUD ---------- */
-  async function addCatalogItem(data) {
-    try {
-      const { data: row, error } = await supabase.from("price_catalog").insert(data).select().single();
-      if (error) throw error;
-      setPriceCatalog((prev) => [...prev, row]);
-      showToast("Komponen ditambahkan ke katalog.");
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal menyimpan ke katalog.", "error");
-    }
-  }
-  async function updateCatalogItem(id, patch) {
-    try {
-      const before = priceCatalog.find((i) => i.id === id);
-      if (before) {
-        const { error: histErr } = await supabase.from("price_catalog_history").insert({
-          item_id: before.id,
-          paket: before.paket,
-          kode: before.kode,
-          komponen: before.komponen,
-          merk: before.merk,
-          nama_barang: before.nama_barang,
-          qty_per_unit: before.qty_per_unit,
-          harga_satuan: before.harga_satuan,
-        });
-        if (histErr) console.error("Gagal menyimpan riwayat katalog:", histErr);
-      }
-      const { error } = await supabase.from("price_catalog").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", id);
-      if (error) throw error;
-      setPriceCatalog((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)));
-      showToast("Katalog diperbarui, versi lama tersimpan di riwayat.");
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal memperbarui katalog.", "error");
-    }
-  }
-  async function fetchCatalogHistory(itemId) {
-    try {
-      const { data, error } = await supabase
-        .from("price_catalog_history")
-        .select("*")
-        .eq("item_id", itemId)
-        .order("recorded_at", { ascending: false });
-      if (error) throw error;
-      return data || [];
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal memuat riwayat katalog.", "error");
-      return [];
-    }
-  }
-  async function deleteCatalogItem(id) {
-    try {
-      const { error } = await supabase.from("price_catalog").delete().eq("id", id);
-      if (error) throw error;
-      setPriceCatalog((prev) => prev.filter((i) => i.id !== id));
-      showToast("Komponen dihapus dari katalog.");
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal menghapus dari katalog.", "error");
-    }
-  }
-
   const persistSignatures = useCallback(async (p, c) => {
     try {
       await window.storage.set("bk_signatures", JSON.stringify({ preparer: p, checker: c }), false);
@@ -634,35 +486,6 @@ export default function BukuKas() {
     });
   }, [scopedEntries]);
 
-  // Nomor nota berikutnya (ditulis tangan di nota fisik) untuk scope yang sedang dibuka
-  const nextNoNota = useMemo(
-    () => nextNotaNumber(entries, { mode, projectId: currentProjectId, bulan: currentMonth }),
-    [entries, mode, currentProjectId, currentMonth]
-  );
-  const notaPhotoCount = useMemo(
-    () => rows.reduce((s, r) => s + (r.fotoNota ? r.fotoNota.length : 0), 0),
-    [rows]
-  );
-
-  // Saat opsi "lampiran nota" dinyalakan di pratinjau, siapkan fotonya
-  useEffect(() => {
-    if (!showPreview || !notaOpt.on) return undefined;
-    const missing = rows.flatMap((r) => r.fotoNota || []).filter((p) => !notaMap[p]);
-    if (!missing.length) return undefined;
-    let cancelled = false;
-    setNotaLoading(true);
-    getNotaDataUrls(missing)
-      .then((m) => { if (!cancelled) setNotaMap((prev) => ({ ...prev, ...m })); })
-      .finally(() => { if (!cancelled) setNotaLoading(false); });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPreview, notaOpt.on, rows]);
-
-  // Tutup pratinjau -> opsi lampiran kembali mati (supaya tidak ikut tercetak tanpa sengaja)
-  useEffect(() => {
-    if (!showPreview) setNotaOpt((o) => (o.on ? { ...o, on: false } : o));
-  }, [showPreview]);
-
   const uniqueCenters = useMemo(() => {
     const set = new Set(entries.map((e) => (e.center || "").trim()).filter(Boolean));
     return Array.from(set).sort();
@@ -690,67 +513,21 @@ export default function BukuKas() {
     setEditingEntry(entry);
     setShowEntryModal(true);
   }
-  // Folder penyimpanan foto nota: project -> project/<id>, bulanan -> bulanan/<id user>
-  function notaFolder(scope, projectId) {
-    return scope === "project" ? `project/${projectId}` : `bulanan/${currentUser?.id || "anon"}`;
-  }
   async function saveEntry(data) {
-    const { _inventaris, _notaNew = [], ...entryData } = data;
-    let savedId;
+    const { _inventaris, ...entryData } = data;
     if (editingEntry) {
-      // foto baru diunggah dulu; kalau gagal, form tetap terbuka supaya bisa dicoba lagi
-      let uploaded = [];
-      if (_notaNew.length) {
-        try {
-          uploaded = await uploadNotaPhotos(_notaNew, notaFolder(editingEntry.scope, editingEntry.projectId), editingEntry.id);
-        } catch (err) {
-          console.error(err);
-          showToast("Gagal mengunggah foto nota. Cek koneksi lalu coba lagi.", "error");
-          return;
-        }
-      }
-      const keptPaths = entryData.fotoNota || [];
-      const removed = (editingEntry.fotoNota || []).filter((p) => !keptPaths.includes(p));
-      const fotoNota = [...keptPaths, ...uploaded];
-      const patch = { ...entryData };
-      delete patch.fotoNota;
-      if (fotoNota.length) patch.fotoNota = fotoNota;
-      const next = entries.map((e) => {
-        if (e.id !== editingEntry.id) return e;
-        const merged = { ...e, ...patch };
-        if (!fotoNota.length) delete merged.fotoNota;
-        return merged;
-      });
+      const next = entries.map((e) => (e.id === editingEntry.id ? { ...e, ...entryData } : e));
       await persistEntries(next);
-      if (removed.length) removeNotaPhotos(removed);
       showToast("Catatan diperbarui.");
-      savedId = editingEntry.id;
     } else {
-      const newId = uid();
-      let uploaded = [];
-      if (_notaNew.length) {
-        try {
-          uploaded = await uploadNotaPhotos(
-            _notaNew,
-            notaFolder(mode, mode === "project" ? currentProjectId : null),
-            newId
-          );
-        } catch (err) {
-          console.error(err);
-          showToast("Gagal mengunggah foto nota. Cek koneksi lalu coba lagi.", "error");
-          return;
-        }
-      }
       const newEntry = {
-        id: newId,
+        id: uid(),
         scope: mode,
         bulan: mode === "bulanan" ? currentMonth : null,
         projectId: mode === "project" ? currentProjectId : null,
         createdAt: Date.now(),
         ...entryData,
       };
-      delete newEntry.fotoNota;
-      if (uploaded.length) newEntry.fotoNota = uploaded;
       await persistEntries([...entries, newEntry]);
       if (_inventaris) {
         await addInventoryItem(_inventaris, {
@@ -758,20 +535,13 @@ export default function BukuKas() {
           txProjectId: mode === "project" ? currentProjectId : null,
         });
       }
-      showToast(newEntry.noNota ? `Catatan ditambahkan. Tulis nomor ${newEntry.noNota} di nota.` : "Catatan ditambahkan.");
-      savedId = newEntry.id;
+      showToast("Catatan ditambahkan.");
     }
     setShowEntryModal(false);
     setEditingEntry(null);
-    // scroll ke baris yang baru saja disimpan supaya langsung terlihat
-    setTimeout(() => {
-      document.querySelector(`[data-entry-id="${savedId}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 150);
   }
   async function deleteEntry(id) {
-    const target = entries.find((e) => e.id === id);
     await persistEntries(entries.filter((e) => e.id !== id));
-    if (target?.fotoNota?.length) removeNotaPhotos(target.fotoNota);
     showToast("Catatan dihapus.");
     setConfirmDeleteId(null);
   }
@@ -788,11 +558,9 @@ export default function BukuKas() {
       setCurrentProjectId(row.id);
       setShowProjectModal(false);
       showToast(`Project "${name}" dibuat.`);
-      return newProj;
     } catch (err) {
       console.error(err);
       showToast("Gagal membuat project.", "error");
-      return null;
     }
   }
   async function renameProject(id, newName) {
@@ -889,42 +657,21 @@ export default function BukuKas() {
   /* ---------- permintaan dana ---------- */
   function openNewRequest() {
     setEditingRequest(null);
-    setRequestDraft(null);
     setShowRequestModal(true);
   }
   function openEditRequest(req) {
     setEditingRequest(req);
-    setRequestDraft(null);
-    setShowRequestModal(true);
-  }
-  function openRequestFromInventory({ items, keterangan }) {
-    setRequestDraft({ keterangan, items });
-    setEditingRequest(null);
-    setMode("permintaan");
     setShowRequestModal(true);
   }
   async function saveRequest(data) {
     if (editingRequest) {
-      let extra = {};
-      if (!editingRequest.noPermintaan) {
-        // Permintaan lama yang belum sempat dapat nomor (mis. dibuat waktu
-        // ada gangguan) — nomori sekarang, sesuai urutan periode tanggalnya.
-        const period = periodCodeMMYY(data.tanggal || editingRequest.tanggal);
-        const seqSamePeriod = requests.filter(
-          (r) => r.id !== editingRequest.id && (r.noPermintaan || "").includes(`-${period}-`)
-        ).length;
-        extra.noPermintaan = `PD-${period}-${String(seqSamePeriod + 1).padStart(3, "0")}`;
-      }
-      const next = requests.map((r) => (r.id === editingRequest.id ? { ...r, ...data, ...extra } : r));
+      const next = requests.map((r) => (r.id === editingRequest.id ? { ...r, ...data } : r));
       await persistRequests(next);
-      showToast(extra.noPermintaan ? `Permintaan dana diperbarui, dinomori ${extra.noPermintaan}.` : "Permintaan dana diperbarui.");
+      showToast("Permintaan dana diperbarui.");
     } else {
-      const period = periodCodeMMYY(data.tanggal);
-      const seqSamePeriod = requests.filter((r) => (r.noPermintaan || "").includes(`-${period}-`)).length;
-      const noPermintaan = `PD-${period}-${String(seqSamePeriod + 1).padStart(3, "0")}`;
-      const newReq = { id: uid(), createdAt: Date.now(), entryId: null, noPermintaan, ...data };
+      const newReq = { id: uid(), createdAt: Date.now(), entryId: null, ...data };
       await persistRequests([...requests, newReq]);
-      showToast(`Permintaan dana ${noPermintaan} disimpan.`);
+      showToast("Permintaan dana disimpan.");
     }
     setShowRequestModal(false);
     setEditingRequest(null);
@@ -937,10 +684,9 @@ export default function BukuKas() {
   function requestTotal(req) {
     return (req.items || []).reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.harga) || 0), 0);
   }
-  async function convertRequestToExpense(req, tanggalPencatatan) {
+  async function convertRequestToExpense(req) {
     const project = projects.find((p) => p.id === req.projectId);
     const items = req.items || [];
-    const tanggal = tanggalPencatatan || req.tanggal;
     // Satu baris buku kas per item, supaya rincian belanja (nama, qty, harga)
     // langsung terlihat di laporan — bukan dirangkum jadi satu baris saja.
     const newEntries = items.map((it) => {
@@ -952,9 +698,8 @@ export default function BukuKas() {
         bulan: null,
         projectId: req.projectId,
         createdAt: Date.now(),
-        tanggal,
+        tanggal: req.tanggal,
         center: it.center || "",
-        noPermintaan: req.noPermintaan || null,
         keterangan: `${it.nama} (${qty} x ${rupiah(harga)})${req.keterangan ? " — " + req.keterangan : ""}`,
         masuk: 0,
         keluar: qty * harga,
@@ -963,29 +708,7 @@ export default function BukuKas() {
     await persistEntries([...entries, ...newEntries]);
     const nextReq = requests.map((r) => (r.id === req.id ? { ...r, entryId: newEntries.map((e) => e.id).join(",") } : r));
     await persistRequests(nextReq);
-    setConvertingRequest(null);
     showToast(`Dicatat sebagai ${newEntries.length} baris pengeluaran di project "${project?.name || ""}".`);
-  }
-
-  async function recordTransferReceived(req, tanggal, jumlah, catatan) {
-    const project = projects.find((p) => p.id === req.projectId);
-    const newEntry = {
-      id: uid(),
-      scope: "project",
-      bulan: null,
-      projectId: req.projectId,
-      createdAt: Date.now(),
-      tanggal,
-      center: "",
-      keterangan: catatan?.trim() ? catatan.trim() : `Terima dana dari Accounting (Permintaan Dana ${dateLabelID(req.tanggal)})`,
-      masuk: jumlah,
-      keluar: 0,
-    };
-    await persistEntries([...entries, newEntry]);
-    const nextReq = requests.map((r) => (r.id === req.id ? { ...r, transferId: newEntry.id } : r));
-    await persistRequests(nextReq);
-    setTransferringRequest(null);
-    showToast(`Penerimaan dana dicatat di project "${project?.name || ""}".`);
   }
 
   function escapeHtml(s) {
@@ -995,12 +718,9 @@ export default function BukuKas() {
   }
 
   function buildReportHTML(opts = {}) {
-    const { preview = false, withNota = notaOpt.on, notaData = notaMap } = opts;
+    const { preview = false } = opts;
     const scopeTitle = mode === "bulanan" ? "Laporan Kas Bulanan" : "Laporan Kas Project";
     const scopeSub = mode === "bulanan" ? monthLabel(currentMonth) : (currentProject?.name || "");
-    const notaAppendix = withNota
-      ? buildNotaAppendixHTML({ rows, notaMap: notaData, perPage: notaOpt.perPage, title: `${scopeTitle} ${scopeSub}`.trim() })
-      : "";
     const isSelesai = mode === "project" && currentProject?.status === "selesai";
     const stampHtml = isSelesai
       ? `<div class="stamp">SELESAI<br><span style="font-size:9px;font-weight:400;letter-spacing:.03em">${dateLabelID(currentProject.selesaiAt)}</span></div>`
@@ -1010,13 +730,12 @@ export default function BukuKas() {
         <td class="mono nowrap" style="text-align:center;color:#8a8672">${r.no}</td>
         <td class="mono nowrap">${dateLabelID(r.tanggal)}</td>
         <td>${escapeHtml(r.center || "—")}</td>
-        ${mode === "project" ? `<td class="mono nowrap" style="color:#7C5E20">${escapeHtml(formatNoPD(r.noPermintaan) || "—")}</td>` : ""}
-        <td>${escapeHtml(r.keterangan)}${r.noNota ? `<div class="notano">Nota ${escapeHtml(r.noNota)}</div>` : ""}</td>
+        <td>${escapeHtml(r.keterangan)}</td>
         <td class="mono nowrap amount" style="text-align:right;color:#2E6B4F;font-weight:500">${r.masuk ? rupiah(r.masuk) : "—"}</td>
         <td class="mono nowrap amount" style="text-align:right;color:#9C3B34;font-weight:500">${r.keluar ? rupiah(r.keluar) : "—"}</td>
         <td class="mono nowrap amount" style="text-align:right;font-weight:700">${rupiah(r.saldo)}</td>
       </tr>`).join("");
-    const colCount = mode === "project" ? 8 : 7;
+    const colCount = 7;
     return `<!DOCTYPE html>
 <html lang="id"><head><meta charset="UTF-8">
 <title>${escapeHtml(scopeTitle)} — ${escapeHtml(scopeSub)}</title>
@@ -1077,7 +796,6 @@ export default function BukuKas() {
       display:flex;flex-direction:column;min-height:263mm;}
     .sig{margin-top:auto !important;padding-top:40px;}
   }
-  ${NOTA_REPORT_CSS}
 </style></head>
 <body>
   <div class="toolbar"${preview ? ' style="display:none"' : ""}><button class="printbtn" onclick="window.print()">🖨 Cetak / Simpan PDF</button></div>
@@ -1108,13 +826,12 @@ export default function BukuKas() {
       <thead><tr>
         <th class="nowrap">No</th><th class="nowrap">Tanggal</th>
         <th style="min-width:70px">Center</th>
-        ${mode === "project" ? '<th class="nowrap">No PD</th>' : ""}
         <th style="width:100%">Keterangan</th><th class="nowrap" style="text-align:right">Uang Masuk</th>
         <th class="nowrap" style="text-align:right">Uang Keluar</th><th class="nowrap" style="text-align:right">Saldo</th>
       </tr></thead>
       <tbody>${bodyRows || `<tr><td colspan="${colCount}" class="empty">Belum ada catatan.</td></tr>`}</tbody>
       ${rows.length ? `<tfoot><tr>
-        <td colspan="${mode === "project" ? 5 : 4}">Total</td>
+        <td colspan="4">Total</td>
         <td class="nowrap" style="text-align:right;color:#2E6B4F">${rupiah(totals.masuk)}</td>
         <td class="nowrap" style="text-align:right;color:#9C3B34">${rupiah(totals.keluar)}</td>
         <td class="nowrap" style="text-align:right">${rupiah(totals.sisa)}</td>
@@ -1132,23 +849,12 @@ export default function BukuKas() {
     </div>
     <footer>Buku Kas — dokumen ini dibuat secara digital</footer>
   </div>
-  ${notaAppendix}
 </body></html>`;
   }
 
-  async function handlePrint() {
+  function handlePrint() {
     persistSignatures(preparer, checker);
-    let data = notaMap;
-    if (notaOpt.on) {
-      const missing = rows.flatMap((r) => r.fotoNota || []).filter((p) => !notaMap[p]);
-      if (missing.length) {
-        showToast("Menyiapkan foto nota untuk laporan...");
-        const m = await getNotaDataUrls(missing);
-        data = { ...notaMap, ...m };
-        setNotaMap(data);
-      }
-    }
-    const html = buildReportHTML({ notaData: data });
+    const html = buildReportHTML();
     const blob = new Blob([html], { type: "text/html" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1229,7 +935,7 @@ export default function BukuKas() {
       <div class="mark">${escapeHtml(logoText)}</div>
       <p class="eyebrow">${escapeHtml(companyName || "Buku Kas")}</p>
       <h1>${escapeHtml(project?.name || "-")}</h1>
-      <p class="scope">Form Permintaan Dana ${req.noPermintaan ? "— " + escapeHtml(formatNoPD(req.noPermintaan)) : ""}</p>
+      <p class="scope">Form Permintaan Dana</p>
       <p class="meta">Tanggal: ${dateLabelID(req.tanggal)}</p>
     </header>
     <div class="infobar">
@@ -1253,11 +959,11 @@ export default function BukuKas() {
     </table>
     <div class="sig">
       <div class="col">
-        <div class="name">${escapeHtml(req.dibuatOleh || preparer) || "\u00A0"}</div>
+        <div class="name">${escapeHtml(preparer) || "\u00A0"}</div>
         <div class="lbl">DIAJUKAN OLEH</div>
       </div>
       <div class="col">
-        <div class="name">${escapeHtml(req.diperiksaOleh || checker) || "\u00A0"}</div>
+        <div class="name">${escapeHtml(checker) || "\u00A0"}</div>
         <div class="lbl">DISETUJUI OLEH</div>
       </div>
     </div>
@@ -1275,8 +981,7 @@ export default function BukuKas() {
     const a = document.createElement("a");
     a.href = url;
     const scopeName = (project?.name || "project").replace(/[^a-z0-9]+/gi, "-");
-    const pdPart = req.noPermintaan ? `${formatNoPD(req.noPermintaan)}-` : "";
-    a.download = `Permintaan-Dana-${pdPart}${scopeName}-${req.tanggal}.html`;
+    a.download = `Permintaan-Dana-${scopeName}-${req.tanggal}.html`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1344,8 +1049,6 @@ export default function BukuKas() {
               { key: "project", label: "Uang Project" },
               { key: "permintaan", label: "Permintaan Dana" },
               { key: "inventaris", label: "Inventaris" },
-              { key: "katalog", label: "Katalog" },
-              { key: "servis", label: "Servis" },
               { key: "laporan", label: "Laporan" },
             ].map((t) => (
               <button
@@ -1369,7 +1072,7 @@ export default function BukuKas() {
 
       <div className="max-w-5xl mx-auto px-4 sm:px-8 py-6">
         {/* SCOPE SELECTOR */}
-        {mode !== "inventaris" && mode !== "laporan" && mode !== "katalog" && mode !== "servis" && (
+        {mode !== "inventaris" && mode !== "laporan" && (
         <div className="no-print flex flex-wrap items-center justify-between gap-3 mb-5">
           {mode === "bulanan" ? (
             <div className="flex items-center gap-2">
@@ -1394,9 +1097,9 @@ export default function BukuKas() {
                 style={{ border: `1px solid ${T.line}`, background: T.white, color: T.ink, minWidth: 200 }}
               >
                 {projects.length === 0 && <option value="">Belum ada project</option>}
-                {projects.map((p) => (
+                {projectsNewestFirst(projects).map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} {p.status === "selesai" ? "— Selesai" : ""}
+                    {projectOptionLabel(p, true)}
                   </option>
                 ))}
               </select>
@@ -1449,8 +1152,8 @@ export default function BukuKas() {
                 style={{ border: `1px solid ${T.line}`, background: T.white, color: T.ink, minWidth: 200 }}
               >
                 <option value="">Semua Project</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
+                {projectsNewestFirst(projects).map((p) => (
+                  <option key={p.id} value={p.id}>{projectOptionLabel(p)}</option>
                 ))}
               </select>
             </div>
@@ -1515,13 +1218,13 @@ export default function BukuKas() {
                 <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
                   <thead>
                     <tr style={{ background: T.paperDark, borderBottom: `2px solid ${T.brassDark}` }}>
-                      <Th style={{ width: 80 }}>No PD</Th>
+                      <Th style={{ width: 44 }}>No</Th>
                       <Th style={{ width: 100 }}>Tanggal</Th>
                       <Th>Project</Th>
                       <Th>Keperluan</Th>
                       <Th style={{ width: 90 }}>Item</Th>
                       <Th align="right">Grand Total</Th>
-                      <Th style={{ width: 150 }}>Status</Th>
+                      <Th style={{ width: 110 }}>Status</Th>
                       <Th style={{ width: 130 }}></Th>
                     </tr>
                   </thead>
@@ -1542,41 +1245,26 @@ export default function BukuKas() {
                         <tr key={r.id} style={{ borderBottom: `1px solid ${T.line}` }}
                           className="hover:bg-black/[0.02] cursor-pointer"
                           onClick={() => openEditRequest(r)}>
-                          <Td className="bk-mono font-semibold" style={{ color: T.brassDark }}>{formatNoPD(r.noPermintaan)}</Td>
+                          <Td className="bk-mono">{i + 1}</Td>
                           <Td className="bk-mono">{dateLabelID(r.tanggal)}</Td>
                           <Td>{project?.name || "-"}</Td>
                           <Td>{r.keterangan || "-"}</Td>
                           <Td>{(r.items || []).length} item</Td>
                           <Td align="right" className="bk-mono font-semibold">{rupiah(grand)}</Td>
                           <Td>
-                            <div className="flex flex-col gap-1">
-                              {r.entryId ? (
-                                <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full w-fit"
-                                  style={{ background: T.masukBg, color: T.masuk }}>
-                                  <CheckCircle size={11} /> Dicatat
-                                </span>
-                              ) : (
-                                <span className="text-xs" style={{ color: T.inkSoft }}>Belum dicatat</span>
-                              )}
-                              {r.entryId && (
-                                r.transferId ? (
-                                  <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full w-fit"
-                                    style={{ background: T.brass + "22", color: T.brassDark }}>
-                                    <CheckCircle size={11} /> Dana Diterima
-                                  </span>
-                                ) : (
-                                  <button onClick={(e) => { e.stopPropagation(); setTransferringRequest(r); }}
-                                    className="text-xs font-medium underline text-left w-fit" style={{ color: T.brassDark }}>
-                                    + Catat Terima Dana
-                                  </button>
-                                )
-                              )}
-                            </div>
+                            {r.entryId ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full"
+                                style={{ background: T.masukBg, color: T.masuk }}>
+                                <CheckCircle size={11} /> Dicatat
+                              </span>
+                            ) : (
+                              <span className="text-xs" style={{ color: T.inkSoft }}>Belum dicatat</span>
+                            )}
                           </Td>
                           <Td align="right">
                             <div className="flex items-center gap-1 justify-end" onClick={(e) => e.stopPropagation()}>
                               {!r.entryId && (
-                                <button onClick={() => setConvertingRequest(r)} title="Catat sebagai pengeluaran di Uang Project"
+                                <button onClick={() => convertRequestToExpense(r)} title="Catat sebagai pengeluaran di Uang Project"
                                   className="p-1.5 rounded hover:bg-black/5">
                                   <ArrowRightCircle size={14} style={{ color: T.brassDark }} />
                                 </button>
@@ -1606,25 +1294,6 @@ export default function BukuKas() {
             onUpdate={updateInventoryItem}
             onDelete={deleteInventoryItem}
             onAddMaintenance={addInventoryMaintenance}
-            onRequestReplacement={openRequestFromInventory}
-            catalog={priceCatalog}
-          />
-        ) : mode === "katalog" ? (
-          <CatalogView
-            catalog={priceCatalog}
-            onAdd={addCatalogItem}
-            onUpdate={updateCatalogItem}
-            onDelete={deleteCatalogItem}
-            onFetchHistory={fetchCatalogHistory}
-          />
-        ) : mode === "servis" ? (
-          <ServisView
-            logs={serviceLogs}
-            inventoryItems={inventoryItems}
-            onAdd={addServiceLog}
-            onUpdate={updateServiceLog}
-            onDelete={deleteServiceLog}
-            onAddMaintenance={addInventoryMaintenance}
           />
         ) : mode === "laporan" ? (
           <LaporanInventaris items={inventoryItems} />
@@ -1651,7 +1320,6 @@ export default function BukuKas() {
                   <Th style={{ width: 44 }}>No</Th>
                   <Th style={{ width: 100 }}>Tanggal</Th>
                   <Th style={{ width: 120 }}>Center</Th>
-                  {mode === "project" && <Th style={{ width: 90 }}>No PD</Th>}
                   {mode === "project" && <Th>Project</Th>}
                   <Th>Keterangan</Th>
                   <Th align="right">Uang Masuk</Th>
@@ -1663,45 +1331,20 @@ export default function BukuKas() {
               <tbody>
                 {rows.length === 0 && (
                   <tr>
-                    <td colSpan={9} className="text-center py-10 text-sm" style={{ color: T.inkSoft }}>
+                    <td colSpan={8} className="text-center py-10 text-sm" style={{ color: T.inkSoft }}>
                       Belum ada catatan{mode === "bulanan" ? " di bulan ini." : " di project ini."}
                     </td>
                   </tr>
                 )}
                 {rows.map((r) => (
-                  <tr key={r.id} data-entry-id={r.id} style={{ borderBottom: `1px solid ${T.line}` }}
+                  <tr key={r.id} style={{ borderBottom: `1px solid ${T.line}` }}
                     className="hover:bg-black/[0.02] cursor-pointer"
                     onClick={() => openEditEntry(r)}>
                     <Td className="bk-mono">{r.no}</Td>
                     <Td className="bk-mono">{dateLabelID(r.tanggal)}</Td>
                     <Td style={{ color: T.inkSoft }}>{r.center || "—"}</Td>
-                    {mode === "project" && (
-                      <Td className="bk-mono" style={{ color: T.brassDark }}>{formatNoPD(r.noPermintaan) || "—"}</Td>
-                    )}
                     {mode === "project" && <Td>{projects.find((p) => p.id === r.projectId)?.name || "-"}</Td>}
-                    <Td>
-                      {r.keterangan}
-                      {(r.noNota || (r.fotoNota && r.fotoNota.length > 0)) && (
-                        <div className="no-print flex items-center flex-wrap gap-2 mt-1">
-                          {r.noNota && (
-                            <span className="bk-mono text-[11px] px-1.5 py-0.5 rounded" style={{ background: T.paperDark, color: T.brassDark }}>
-                              {r.noNota}
-                            </span>
-                          )}
-                          {r.fotoNota && r.fotoNota.length > 0 ? (
-                            <button
-                              onClick={(e) => { e.stopPropagation(); setViewNota({ title: `${r.noNota || "Nota"} — ${r.keterangan}`, paths: r.fotoNota }); }}
-                              className="flex items-center gap-1 text-[11px] underline"
-                              style={{ color: T.inkSoft }}
-                            >
-                              <Paperclip size={11} /> {r.fotoNota.length} foto
-                            </button>
-                          ) : (
-                            r.keluar > 0 && <span className="text-[11px]" style={{ color: T.inkSoft }}>belum ada foto</span>
-                          )}
-                        </div>
-                      )}
-                    </Td>
+                    <Td>{r.keterangan}</Td>
                     <Td align="right" className="bk-mono" style={{ color: T.masuk }}>
                       {r.masuk ? rupiah(r.masuk) : "—"}
                     </Td>
@@ -1724,7 +1367,7 @@ export default function BukuKas() {
               {rows.length > 0 && (
                 <tfoot>
                   <tr style={{ borderTop: `2px solid ${T.brassDark}`, background: T.paperDark }}>
-                    <Td colSpan={mode === "project" ? 6 : 4} className="font-semibold">Total</Td>
+                    <Td colSpan={mode === "project" ? 5 : 4} className="font-semibold">Total</Td>
                     <Td align="right" className="bk-mono font-bold" style={{ color: T.masuk }}>{rupiah(totals.masuk)}</Td>
                     <Td align="right" className="bk-mono font-bold" style={{ color: T.keluar }}>{rupiah(totals.keluar)}</Td>
                     <Td align="right" className="bk-mono font-bold">{rupiah(totals.sisa)}</Td>
@@ -1786,27 +1429,6 @@ export default function BukuKas() {
       </div>
 
 
-      {ready && (mode === "bulanan" || (mode === "project" && !locked && currentProjectId)) && (
-        <button
-          onClick={openNewEntry}
-          title="Tambah Catatan"
-          className="no-print fixed bottom-24 right-5 sm:right-8 w-14 h-14 rounded-full flex items-center justify-center shadow-lg z-40"
-          style={{ background: T.brass, color: T.white }}
-        >
-          <Plus size={26} />
-        </button>
-      )}
-      {ready && mode === "permintaan" && projects.length > 0 && (
-        <button
-          onClick={openNewRequest}
-          title="Buat Permintaan Dana"
-          className="no-print fixed bottom-24 right-5 sm:right-8 w-14 h-14 rounded-full flex items-center justify-center shadow-lg z-40"
-          style={{ background: T.brass, color: T.white }}
-        >
-          <Plus size={26} />
-        </button>
-      )}
-
       {toast && (
         <div className="no-print fixed bottom-4 right-4 px-4 py-2.5 rounded-md text-sm shadow-lg flex items-center gap-2"
           style={{
@@ -1823,13 +1445,9 @@ export default function BukuKas() {
           initial={editingEntry}
           existingCenters={uniqueCenters}
           apiKey={apiKey}
-          suggestedNoNota={nextNoNota}
           onClose={() => { setShowEntryModal(false); setEditingEntry(null); }}
           onSave={saveEntry}
         />
-      )}
-      {viewNota && (
-        <NotaViewer title={viewNota.title} paths={viewNota.paths} onClose={() => setViewNota(null)} />
       )}
       {showProjectModal && (
         <ProjectModal onClose={() => setShowProjectModal(false)} onCreate={createProject} />
@@ -1890,21 +1508,6 @@ export default function BukuKas() {
           onClose={() => setShowMembersModal(false)}
         />
       )}
-      {transferringRequest && (
-        <TransferModal
-          request={transferringRequest}
-          defaultAmount={requestTotal(transferringRequest)}
-          onClose={() => setTransferringRequest(null)}
-          onSave={(tanggal, jumlah, catatan) => recordTransferReceived(transferringRequest, tanggal, jumlah, catatan)}
-        />
-      )}
-      {convertingRequest && (
-        <ConvertModal
-          request={convertingRequest}
-          onClose={() => setConvertingRequest(null)}
-          onSave={(tanggal) => convertRequestToExpense(convertingRequest, tanggal)}
-        />
-      )}
       {pendingImport && (
         <ConfirmModal
           title="Pulihkan Data"
@@ -1928,14 +1531,10 @@ export default function BukuKas() {
       {showRequestModal && (
         <RequestModal
           initial={editingRequest}
-          draft={requestDraft}
           projects={projects}
           existingCenters={uniqueCenters}
           defaultProjectId={requestProjectFilter || projects[0]?.id || ""}
-          defaultPreparer={preparer}
-          defaultChecker={checker}
-          onCreateProject={createProject}
-          onClose={() => { setShowRequestModal(false); setEditingRequest(null); setRequestDraft(null); }}
+          onClose={() => { setShowRequestModal(false); setEditingRequest(null); }}
           onSave={saveRequest}
         />
       )}
@@ -1959,46 +1558,6 @@ export default function BukuKas() {
                 </button>
               </div>
             </div>
-            <div className="flex-shrink-0 grid grid-cols-2 gap-3 px-4 py-3" style={{ background: T.paperDark, borderBottom: `1px solid ${T.line}` }}>
-              <div>
-                <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Dibuat oleh</label>
-                <input value={preparer} onChange={(e) => setPreparer(e.target.value)}
-                  onBlur={() => persistSignatures(preparer, checker)}
-                  placeholder="Nama" className="w-full text-sm px-2 py-1.5 rounded-md"
-                  style={{ border: `1px solid ${T.line}` }} />
-              </div>
-              <div>
-                <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Diperiksa oleh</label>
-                <input value={checker} onChange={(e) => setChecker(e.target.value)}
-                  onBlur={() => persistSignatures(preparer, checker)}
-                  placeholder="Nama" className="w-full text-sm px-2 py-1.5 rounded-md"
-                  style={{ border: `1px solid ${T.line}` }} />
-              </div>
-            </div>
-            {notaPhotoCount > 0 && (
-              <div className="flex-shrink-0 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5"
-                style={{ background: T.paperDark, borderBottom: `1px solid ${T.line}` }}>
-                <label className="flex items-center gap-2 text-sm" style={{ color: T.ink }}>
-                  <input type="checkbox" checked={notaOpt.on}
-                    onChange={(e) => setNotaOpt((o) => ({ ...o, on: e.target.checked }))} />
-                  Sertakan lampiran nota ({notaPhotoCount} foto)
-                </label>
-                {notaOpt.on && (
-                  <select value={notaOpt.perPage}
-                    onChange={(e) => setNotaOpt((o) => ({ ...o, perPage: Number(e.target.value) }))}
-                    className="text-xs px-2 py-1.5 rounded-md" style={{ border: `1px solid ${T.line}` }}>
-                    <option value={2}>2 foto per lembar (besar)</option>
-                    <option value={4}>4 foto per lembar</option>
-                    <option value={6}>6 foto per lembar (kecil)</option>
-                  </select>
-                )}
-                {notaLoading && (
-                  <span className="flex items-center gap-1 text-xs" style={{ color: T.inkSoft }}>
-                    <Loader2 size={12} className="animate-spin" /> memuat foto...
-                  </span>
-                )}
-              </div>
-            )}
             <iframe title="Pratinjau Laporan" srcDoc={buildReportHTML({ preview: true })} className="flex-1 w-full border-0" />
           </div>
         </div>
@@ -2156,7 +1715,7 @@ function ModalShell({ onClose, title, children }) {
   );
 }
 
-function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "", onClose, onSave }) {
+function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) {
   const [jenis, setJenis] = useState(initial ? (initial.masuk ? "masuk" : "keluar") : "keluar");
   const [tanggal, setTanggal] = useState(initial?.tanggal || todayISO());
   const [center, setCenter] = useState(initial?.center || "");
@@ -2165,38 +1724,6 @@ function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrError, setOcrError] = useState("");
   const fileRef = useRef(null);
-
-  // Foto nota: yang sudah tersimpan (kept) + foto baru yang menunggu disimpan (added)
-  const [keptPhotos, setKeptPhotos] = useState(initial?.fotoNota || []);
-  const [addedPhotos, setAddedPhotos] = useState([]); // [{ id, blob, url }]
-  const [photoBusy, setPhotoBusy] = useState(false);
-  const noNota = initial?.noNota || (jenis === "keluar" ? suggestedNoNota : "");
-
-  async function addPhotoFiles(files) {
-    const room = MAX_FOTO_PER_NOTA - keptPhotos.length - addedPhotos.length;
-    if (room <= 0) return;
-    setPhotoBusy(true);
-    try {
-      const made = [];
-      for (const f of files.slice(0, room)) {
-        const blob = await compressImage(f);
-        made.push({ id: uid(), blob, url: URL.createObjectURL(blob) });
-      }
-      setAddedPhotos((prev) => [...prev, ...made]);
-    } catch (err) {
-      console.error(err);
-      alert("Foto tidak bisa diproses. Coba foto lain atau ambil ulang.");
-    } finally {
-      setPhotoBusy(false);
-    }
-  }
-  function removeAddedPhoto(id) {
-    setAddedPhotos((prev) => {
-      const t = prev.find((p) => p.id === id);
-      if (t) URL.revokeObjectURL(t.url);
-      return prev.filter((p) => p.id !== id);
-    });
-  }
 
   // Pembelian barang inventaris toko (opsional, hanya untuk Uang Keluar & catatan baru)
   const [isInventaris, setIsInventaris] = useState(false);
@@ -2217,7 +1744,6 @@ function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "
     }
     setOcrBusy(true);
     setOcrError("");
-    addPhotoFiles([file]); // foto yang sama ikut disimpan sebagai lampiran nota
     try {
       const base64 = await fileToBase64(file);
       const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -2271,19 +1797,12 @@ function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "
       alert("Isi merk barang untuk masuk ke inventaris.");
       return;
     }
-    if (photoBusy) {
-      alert("Foto masih diproses, tunggu sebentar lalu simpan lagi.");
-      return;
-    }
     onSave({
       tanggal,
       center: center.trim(),
       keterangan: keterangan.trim(),
       masuk: jenis === "masuk" ? amount : 0,
       keluar: jenis === "keluar" ? amount : 0,
-      ...(jenis === "keluar" && noNota ? { noNota } : {}),
-      fotoNota: keptPhotos,
-      _notaNew: addedPhotos.map((p) => p.blob),
       ...(isInventaris && !initial
         ? {
             _inventaris: {
@@ -2361,28 +1880,6 @@ function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "
         placeholder="0" className="bk-mono w-full text-sm px-3 py-2 rounded-md mb-4"
         style={{ border: `1px solid ${T.line}` }} />
 
-      {jenis === "keluar" && (
-        <div className="rounded-md p-3 mb-4" style={{ background: T.paper }}>
-          <div className="flex items-center justify-between gap-3 mb-3">
-            <div>
-              <div className="text-xs font-medium" style={{ color: T.inkSoft }}>Nomor nota</div>
-              <div className="bk-mono text-lg font-semibold" style={{ color: T.brassDark }}>{noNota || "—"}</div>
-            </div>
-            <div className="text-[11px] text-right" style={{ color: T.inkSoft }}>
-              Tulis nomor ini dengan pulpen<br />di nota fisik, lalu difoto.
-            </div>
-          </div>
-          <NotaPicker
-            kept={keptPhotos}
-            added={addedPhotos}
-            busy={photoBusy}
-            onAddFiles={addPhotoFiles}
-            onRemoveKept={(p) => setKeptPhotos((prev) => prev.filter((x) => x !== p))}
-            onRemoveAdded={removeAddedPhoto}
-          />
-        </div>
-      )}
-
       {!initial && jenis === "keluar" && (
         <>
           <label className="flex items-center gap-2 text-sm mb-3">
@@ -2444,46 +1941,14 @@ function EntryModal({ initial, existingCenters = [], apiKey, suggestedNoNota = "
   );
 }
 
-function RequestModal({ initial, draft, projects, existingCenters = [], defaultProjectId, defaultPreparer = "", defaultChecker = "", onCreateProject, onClose, onSave }) {
+function RequestModal({ initial, projects, existingCenters = [], defaultProjectId, onClose, onSave }) {
   const [projectId, setProjectId] = useState(initial?.projectId || defaultProjectId || "");
   const [tanggal, setTanggal] = useState(initial?.tanggal || todayISO());
   const [peminta, setPeminta] = useState(initial?.peminta || "");
-  const [keterangan, setKeterangan] = useState(initial?.keterangan || draft?.keterangan || "");
-  const [dibuatOleh, setDibuatOleh] = useState(initial?.dibuatOleh ?? defaultPreparer);
-  const [diperiksaOleh, setDiperiksaOleh] = useState(initial?.diperiksaOleh ?? defaultChecker);
+  const [keterangan, setKeterangan] = useState(initial?.keterangan || "");
   const [items, setItems] = useState(
-    initial?.items?.length
-      ? initial.items.map((it) => ({ center: "", ...it }))
-      : draft?.items?.length
-        ? draft.items.map((it) => ({ center: "", ...it }))
-        : [{ id: uid(), center: "", nama: "", qty: "", harga: "" }]
+    initial?.items?.length ? initial.items.map((it) => ({ center: "", ...it })) : [{ id: uid(), center: "", nama: "", qty: "", harga: "" }]
   );
-  const [localExtraProjects, setLocalExtraProjects] = useState([]);
-  const [showNewProjectRow, setShowNewProjectRow] = useState(false);
-  const [newProjectName, setNewProjectName] = useState("");
-  const [creatingProject, setCreatingProject] = useState(false);
-
-  const allProjects = useMemo(() => {
-    const merged = [...projects];
-    localExtraProjects.forEach((p) => { if (!merged.find((m) => m.id === p.id)) merged.push(p); });
-    return merged;
-  }, [projects, localExtraProjects]);
-
-  async function handleCreateProjectInline() {
-    if (!newProjectName.trim() || !onCreateProject) return;
-    setCreatingProject(true);
-    try {
-      const newProj = await onCreateProject(newProjectName.trim());
-      if (newProj) {
-        setLocalExtraProjects((prev) => [...prev, newProj]);
-        setProjectId(newProj.id);
-        setNewProjectName("");
-        setShowNewProjectRow(false);
-      }
-    } finally {
-      setCreatingProject(false);
-    }
-  }
 
   function updateItem(id, field, value) {
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, [field]: value } : it)));
@@ -2506,8 +1971,6 @@ function RequestModal({ initial, draft, projects, existingCenters = [], defaultP
       tanggal,
       peminta: peminta.trim(),
       keterangan: keterangan.trim(),
-      dibuatOleh: dibuatOleh.trim(),
-      diperiksaOleh: diperiksaOleh.trim(),
       items: items
         .filter((it) => it.nama.trim())
         .map((it) => ({ id: it.id, center: (it.center || "").trim(), nama: it.nama.trim(), qty: Number(it.qty) || 0, harga: Number(it.harga) || 0 })),
@@ -2527,43 +1990,14 @@ function RequestModal({ initial, draft, projects, existingCenters = [], defaultP
           <button onClick={onClose} className="p-1 rounded hover:bg-black/5"><X size={18} /></button>
         </div>
 
-        {!initial && draft && (
-          <div className="text-xs rounded-md px-3 py-2 mb-3" style={{ background: T.keluarBg, color: T.keluar }}>
-            Diisi otomatis dari unit yang dipilih di Inventaris — pilih project tujuan dan isi harga satuan tiap unit di bawah.
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
           <div>
             <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Project</label>
             <select value={projectId} onChange={(e) => setProjectId(e.target.value)}
               className="w-full text-sm px-3 py-2 rounded-md" style={{ border: `1px solid ${T.line}` }}>
               <option value="">Pilih project...</option>
-              {allProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {projectsNewestFirst(projects).map((p) => <option key={p.id} value={p.id}>{projectOptionLabel(p)}</option>)}
             </select>
-            {!showNewProjectRow ? (
-              <button type="button" onClick={() => setShowNewProjectRow(true)}
-                className="text-xs font-medium underline mt-1" style={{ color: T.brassDark }}>
-                + Project Baru
-              </button>
-            ) : (
-              <div className="flex gap-1.5 mt-1.5">
-                <input autoFocus value={newProjectName} onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="Nama project baru"
-                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleCreateProjectInline(); } }}
-                  className="flex-1 text-sm px-2 py-1.5 rounded-md" style={{ border: `1px solid ${T.line}` }} />
-                <button type="button" onClick={handleCreateProjectInline}
-                  disabled={creatingProject || !newProjectName.trim()}
-                  className="text-xs font-medium px-3 py-1.5 rounded-md disabled:opacity-40"
-                  style={{ background: T.brass, color: T.white }}>
-                  Buat
-                </button>
-                <button type="button" onClick={() => { setShowNewProjectRow(false); setNewProjectName(""); }}
-                  className="text-xs font-medium px-2 py-1.5 rounded-md" style={{ border: `1px solid ${T.line}` }}>
-                  Batal
-                </button>
-              </div>
-            )}
           </div>
           <div>
             <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Tanggal</label>
@@ -2580,16 +2014,6 @@ function RequestModal({ initial, draft, projects, existingCenters = [], defaultP
             <input value={keterangan} onChange={(e) => setKeterangan(e.target.value)}
               placeholder="mis. Belanja material minggu ke-3" className="w-full text-sm px-3 py-2 rounded-md"
               style={{ border: `1px solid ${T.line}` }} />
-          </div>
-          <div>
-            <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Dibuat oleh (untuk tanda tangan)</label>
-            <input value={dibuatOleh} onChange={(e) => setDibuatOleh(e.target.value)}
-              placeholder="Nama" className="w-full text-sm px-3 py-2 rounded-md" style={{ border: `1px solid ${T.line}` }} />
-          </div>
-          <div>
-            <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Diperiksa/disetujui oleh (untuk tanda tangan)</label>
-            <input value={diperiksaOleh} onChange={(e) => setDiperiksaOleh(e.target.value)}
-              placeholder="Nama" className="w-full text-sm px-3 py-2 rounded-md" style={{ border: `1px solid ${T.line}` }} />
           </div>
         </div>
 
@@ -2720,76 +2144,6 @@ function MembersModal({ projectName, members, busy, onInvite, onRemove, onClose 
           </div>
         ))}
       </div>
-    </ModalShell>
-  );
-}
-
-function TransferModal({ request, defaultAmount, onClose, onSave }) {
-  const [tanggal, setTanggal] = useState(todayISO());
-  const [jumlah, setJumlah] = useState(String(defaultAmount || ""));
-  const [catatan, setCatatan] = useState("");
-
-  function handleSubmit() {
-    const amount = Number(jumlah) || 0;
-    if (!tanggal || amount <= 0) return;
-    onSave(tanggal, amount, catatan);
-  }
-
-  return (
-    <ModalShell onClose={onClose} title="Catat Terima Dana dari Accounting">
-      <p className="text-xs mb-4" style={{ color: T.inkSoft }}>
-        Ini akan menambahkan satu baris <b>Uang Masuk</b> di buku kas project ini, mencatat
-        tanggal dan jumlah dana yang benar-benar ditransfer accounting untuk permintaan dana ini.
-      </p>
-
-      <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Tanggal Diterima</label>
-      <input type="date" value={tanggal} onChange={(e) => setTanggal(e.target.value)}
-        className="w-full text-sm px-3 py-2 rounded-md mb-3" style={{ border: `1px solid ${T.line}` }} />
-
-      <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Jumlah Diterima (Rp)</label>
-      <input type="number" value={jumlah} onChange={(e) => setJumlah(e.target.value)}
-        placeholder="0" className="bk-mono w-full text-sm px-3 py-2 rounded-md mb-1"
-        style={{ border: `1px solid ${T.line}` }} />
-      <p className="text-xs mb-3" style={{ color: T.inkSoft }}>
-        Otomatis terisi sesuai Grand Total permintaan ({rupiah(defaultAmount)}) — ubah kalau jumlah yang ditransfer beda.
-      </p>
-
-      <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Keterangan (opsional)</label>
-      <input value={catatan} onChange={(e) => setCatatan(e.target.value)}
-        placeholder={`Terima dana dari Accounting (Permintaan Dana ${dateLabelID(request.tanggal)})`}
-        className="w-full text-sm px-3 py-2 rounded-md mb-4" style={{ border: `1px solid ${T.line}` }} />
-
-      <button onClick={handleSubmit}
-        disabled={!tanggal || !(Number(jumlah) > 0)}
-        className="w-full py-2 rounded-md text-sm font-medium disabled:opacity-40"
-        style={{ background: T.brass, color: T.white }}>
-        Simpan
-      </button>
-    </ModalShell>
-  );
-}
-
-function ConvertModal({ request, onClose, onSave }) {
-  const [tanggal, setTanggal] = useState(request.tanggal || todayISO());
-
-  return (
-    <ModalShell onClose={onClose} title="Catat sebagai Pengeluaran">
-      <p className="text-xs mb-4" style={{ color: T.inkSoft }}>
-        Setiap item di permintaan dana ini akan dicatat sebagai baris Uang Keluar
-        di buku kas project. Pilih tanggal pencatatannya — defaultnya tanggal
-        permintaan dibuat, tapi bisa diganti (mis. tanggal barang benar-benar dibeli).
-      </p>
-
-      <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Tanggal Pencatatan</label>
-      <input type="date" value={tanggal} onChange={(e) => setTanggal(e.target.value)}
-        className="w-full text-sm px-3 py-2 rounded-md mb-4" style={{ border: `1px solid ${T.line}` }} />
-
-      <button onClick={() => onSave(tanggal)}
-        disabled={!tanggal}
-        className="w-full py-2 rounded-md text-sm font-medium disabled:opacity-40"
-        style={{ background: T.brass, color: T.white }}>
-        Catat Sekarang
-      </button>
     </ModalShell>
   );
 }
