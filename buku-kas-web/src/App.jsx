@@ -884,7 +884,7 @@ export default function BukuKas() {
       </tr>`).join("");
     return `<!DOCTYPE html>
 <html lang="id"><head><meta charset="UTF-8">
-<title>Permintaan Dana — ${escapeHtml(project?.name || "")}</title>
+<title>${escapeHtml(req.judul || "Permintaan Dana")} — ${escapeHtml(project?.name || "")}</title>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Spectral:wght@400;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap');
   @page { size: A4; margin: 16mm 14mm; }
@@ -935,7 +935,7 @@ export default function BukuKas() {
       <div class="mark">${escapeHtml(logoText)}</div>
       <p class="eyebrow">${escapeHtml(companyName || "Buku Kas")}</p>
       <h1>${escapeHtml(project?.name || "-")}</h1>
-      <p class="scope">Form Permintaan Dana</p>
+      <p class="scope">${escapeHtml(req.judul || "Form Permintaan Dana")}</p>
       <p class="meta">Tanggal: ${dateLabelID(req.tanggal)}</p>
     </header>
     <div class="infobar">
@@ -981,7 +981,8 @@ export default function BukuKas() {
     const a = document.createElement("a");
     a.href = url;
     const scopeName = (project?.name || "project").replace(/[^a-z0-9]+/gi, "-");
-    a.download = `Permintaan-Dana-${scopeName}-${req.tanggal}.html`;
+    const judulName = (req.judul || "Permintaan-Dana").replace(/[^a-z0-9]+/gi, "-");
+    a.download = `${judulName}-${scopeName}-${req.tanggal}.html`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1225,7 +1226,7 @@ export default function BukuKas() {
                       <Th style={{ width: 90 }}>Item</Th>
                       <Th align="right">Grand Total</Th>
                       <Th style={{ width: 110 }}>Status</Th>
-                      <Th style={{ width: 130 }}></Th>
+                      <Th style={{ width: 160 }}></Th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1248,7 +1249,7 @@ export default function BukuKas() {
                           <Td className="bk-mono">{i + 1}</Td>
                           <Td className="bk-mono">{dateLabelID(r.tanggal)}</Td>
                           <Td>{project?.name || "-"}</Td>
-                          <Td>{r.keterangan || "-"}</Td>
+                          <Td>{r.judul && <div className="font-semibold">{r.judul}</div>}{r.keterangan || (r.judul ? "" : "-")}</Td>
                           <Td>{(r.items || []).length} item</Td>
                           <Td align="right" className="bk-mono font-semibold">{rupiah(grand)}</Td>
                           <Td>
@@ -1269,6 +1270,10 @@ export default function BukuKas() {
                                   <ArrowRightCircle size={14} style={{ color: T.brassDark }} />
                                 </button>
                               )}
+                              <button onClick={() => setPreviewRequest(r)} title="Pratinjau"
+                                className="p-1.5 rounded hover:bg-black/5">
+                                <Eye size={14} style={{ color: T.inkSoft }} />
+                              </button>
                               <button onClick={() => downloadRequest(r)} title="Cetak"
                                 className="p-1.5 rounded hover:bg-black/5">
                                 <Printer size={14} style={{ color: T.inkSoft }} />
@@ -1536,7 +1541,33 @@ export default function BukuKas() {
           defaultProjectId={requestProjectFilter || projects[0]?.id || ""}
           onClose={() => { setShowRequestModal(false); setEditingRequest(null); }}
           onSave={saveRequest}
+          onPreview={setPreviewRequest}
         />
+      )}
+      {previewRequest && (
+        <div className="no-print fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-6"
+          style={{ background: "rgba(35,40,31,0.6)" }} onClick={() => setPreviewRequest(null)}>
+          <div onClick={(e) => e.stopPropagation()}
+            className="bk-sans w-full h-full sm:max-w-3xl sm:h-[92vh] rounded-lg overflow-hidden flex flex-col"
+            style={{ background: "#EDE7D6" }}>
+            <div className="flex items-center justify-between px-4 py-2.5 flex-shrink-0"
+              style={{ background: T.ink, color: T.white }}>
+              <span className="text-sm font-medium">Pratinjau {previewRequest.judul || "Form Permintaan Dana"}</span>
+              <div className="flex items-center gap-2">
+                <button onClick={() => downloadRequest(previewRequest)}
+                  className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-md font-semibold"
+                  style={{ background: T.brass, color: T.white }}>
+                  <Download size={13} /> Unduh &amp; Cetak
+                </button>
+                <button onClick={() => setPreviewRequest(null)} className="p-1.5 rounded hover:bg-white/10">
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+            <iframe title="Pratinjau Permintaan Dana" srcDoc={buildRequestHTML(previewRequest, { preview: true })}
+              className="flex-1 w-full border-0" />
+          </div>
+        </div>
       )}
       {showPreview && (
         <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-6"
@@ -1941,11 +1972,12 @@ function EntryModal({ initial, existingCenters = [], apiKey, onClose, onSave }) 
   );
 }
 
-function RequestModal({ initial, projects, existingCenters = [], defaultProjectId, onClose, onSave }) {
+function RequestModal({ initial, projects, existingCenters = [], defaultProjectId, onClose, onSave, onPreview }) {
   const [projectId, setProjectId] = useState(initial?.projectId || defaultProjectId || "");
   const [tanggal, setTanggal] = useState(initial?.tanggal || todayISO());
   const [peminta, setPeminta] = useState(initial?.peminta || "");
   const [keterangan, setKeterangan] = useState(initial?.keterangan || "");
+  const [judul, setJudul] = useState(initial?.judul || "");
   const [items, setItems] = useState(
     initial?.items?.length ? initial.items.map((it) => ({ center: "", ...it })) : [{ id: uid(), center: "", nama: "", qty: "", harga: "" }]
   );
@@ -1964,17 +1996,27 @@ function RequestModal({ initial, projects, existingCenters = [], defaultProjectI
   const validItems = items.filter((it) => it.nama.trim() && Number(it.qty) > 0 && Number(it.harga) >= 0);
   const canSave = projectId && validItems.length > 0;
 
-  function handleSubmit() {
-    if (!canSave) return;
-    onSave({
+  function buildPayload() {
+    return {
       projectId,
       tanggal,
       peminta: peminta.trim(),
       keterangan: keterangan.trim(),
+      judul: judul.trim(),
       items: items
         .filter((it) => it.nama.trim())
         .map((it) => ({ id: it.id, center: (it.center || "").trim(), nama: it.nama.trim(), qty: Number(it.qty) || 0, harga: Number(it.harga) || 0 })),
-    });
+    };
+  }
+
+  function handleSubmit() {
+    if (!canSave) return;
+    onSave(buildPayload());
+  }
+
+  function handlePreview() {
+    if (!projectId || !onPreview) return;
+    onPreview({ id: "draft", ...(initial || {}), ...buildPayload() });
   }
 
   return (
@@ -2014,6 +2056,13 @@ function RequestModal({ initial, projects, existingCenters = [], defaultProjectI
             <input value={keterangan} onChange={(e) => setKeterangan(e.target.value)}
               placeholder="mis. Belanja material minggu ke-3" className="w-full text-sm px-3 py-2 rounded-md"
               style={{ border: `1px solid ${T.line}` }} />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="text-xs font-medium block mb-1" style={{ color: T.inkSoft }}>Judul / Nama Permintaan (opsional)</label>
+            <input value={judul} onChange={(e) => setJudul(e.target.value)}
+              placeholder="Form Permintaan Dana" className="w-full text-sm px-3 py-2 rounded-md"
+              style={{ border: `1px solid ${T.line}` }} />
+            <p className="text-xs mt-1" style={{ color: T.inkSoft }}>Tampil sebagai judul di dokumen cetak. Kosongkan untuk memakai "Form Permintaan Dana".</p>
           </div>
         </div>
 
@@ -2092,6 +2141,12 @@ function RequestModal({ initial, projects, existingCenters = [], defaultProjectI
           <button onClick={onClose}
             className="px-4 py-2 rounded-md text-sm font-medium" style={{ border: `1px solid ${T.line}` }}>
             Batal
+          </button>
+          <button onClick={handlePreview}
+            disabled={!projectId}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-md text-sm font-medium disabled:opacity-40"
+            style={{ border: `1px solid ${T.line}`, color: T.ink, background: T.white }}>
+            <Eye size={15} /> Pratinjau
           </button>
           <button onClick={handleSubmit}
             disabled={!canSave}
